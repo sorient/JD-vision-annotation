@@ -1,0 +1,240 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  admin
+  manager
+  annotator
+  reviewer
+  viewer
+}
+
+enum ImageStatus {
+  pending
+  in_progress
+  submitted
+  approved
+  rejected
+}
+
+enum AnnotationType {
+  classification
+  bbox
+  polygon
+  brush
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  username     String   @unique @db.VarChar(64)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  role         Role     @default(annotator)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  assignedImages Image[]      @relation("AssignedImages")
+  reviewedImages Image[]      @relation("ReviewedImages")
+  annotations    Annotation[]
+
+  @@map("users")
+}
+
+model LabelGroup {
+  id          Int      @id @default(autoincrement())
+  name        String   @unique @db.VarChar(128)
+  description String?  @db.Text
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  labels   LabelItem[]
+  projects Project[]
+  datasets Dataset[]
+
+  @@map("label_groups")
+}
+
+/// 库级标签项（原 labels 表；由项目级改为归属标签组）
+model LabelItem {
+  id        Int      @id @default(autoincrement())
+  groupId   Int      @map("group_id")
+  name      String   @db.VarChar(64)
+  color     String   @db.VarChar(16)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  group       LabelGroup   @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  annotations Annotation[]
+
+  @@unique([groupId, name])
+  @@map("labels")
+}
+
+model Project {
+  id           Int      @id @default(autoincrement())
+  name         String   @db.VarChar(128)
+  description  String?  @db.Text
+  /// JSON array of enabled tools: classification | bbox | polygon | brush
+  tools        String   @db.Text
+  labelGroupId Int      @map("label_group_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  labelGroup LabelGroup @relation(fields: [labelGroupId], references: [id])
+  images     Image[]
+
+  @@index([labelGroupId])
+  @@map("projects")
+}
+
+model Image {
+  id             Int         @id @default(autoincrement())
+  projectId      Int         @map("project_id")
+  filename       String      @db.VarChar(255)
+  originalName   String      @map("original_name") @db.VarChar(255)
+  path           String      @db.VarChar(512)
+  width          Int         @default(0)
+  height         Int         @default(0)
+  status         ImageStatus @default(pending)
+  assignedToId   Int?        @map("assigned_to_id")
+  reviewedById   Int?        @map("reviewed_by_id")
+  rejectReason   String?     @map("reject_reason") @db.Text
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  project    Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assignedTo User?        @relation("AssignedImages", fields: [assignedToId], references: [id])
+  reviewedBy User?        @relation("ReviewedImages", fields: [reviewedById], references: [id])
+  annotations Annotation[]
+
+  @@index([projectId, status])
+  @@map("images")
+}
+
+model Annotation {
+  id        Int            @id @default(autoincrement())
+  imageId   Int            @map("image_id")
+  labelId   Int?           @map("label_id")
+  userId    Int?           @map("user_id")
+  type      AnnotationType
+  /// JSON geometry: bbox {x,y,w,h} | polygon {points:[]} | classification {} | brush {}
+  geometry  String         @db.LongText
+  maskPath  String?        @map("mask_path") @db.VarChar(512)
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  image Image     @relation(fields: [imageId], references: [id], onDelete: Cascade)
+  label LabelItem? @relation(fields: [labelId], references: [id], onDelete: SetNull)
+  user  User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([imageId])
+  @@map("annotations")
+}
+
+/// 训练用数据集（精选快照，与项目标注解耦）
+model Dataset {
+  id           Int      @id @default(autoincrement())
+  name         String   @db.VarChar(128)
+  description  String?  @db.Text
+  labelGroupId Int?     @map("label_group_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  labelGroup LabelGroup?   @relation(fields: [labelGroupId], references: [id], onDelete: SetNull)
+  items      DatasetItem[]
+
+  @@index([labelGroupId])
+  @@map("datasets")
+}
+
+model DatasetItem {
+  id              Int      @id @default(autoincrement())
+  datasetId       Int      @map("dataset_id")
+  sourceImageId   Int?     @map("source_image_id")
+  sourceProjectId Int?     @map("source_project_id")
+  /// 相对 UPLOAD_ROOT 的图片路径（入集时复制）
+  imagePath       String   @map("image_path") @db.VarChar(512)
+  filename        String   @db.VarChar(255)
+  originalName    String   @map("original_name") @db.VarChar(255)
+  width           Int      @default(0)
+  height          Int      @default(0)
+  /// 入集时标注快照 JSON 数组
+  annotationsJson String   @map("annotations_json") @db.LongText
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+
+  @@unique([datasetId, sourceImageId])
+  @@index([datasetId])
+  @@map("dataset_items")
+}
+
+enum TrainNodeStatus {
+  unknown
+  online
+  offline
+  busy
+}
+
+enum TrainJobStatus {
+  pending
+  syncing
+  running
+  cancelling
+  succeeded
+  failed
+  cancelled
+}
+
+/// 训练机（SSH 节点，无业务 Web）
+model TrainNode {
+  id         Int             @id @default(autoincrement())
+  name       String          @db.VarChar(128)
+  host       String          @db.VarChar(255)
+  port       Int             @default(22)
+  username   String          @db.VarChar(64)
+  /// 相对远端家目录，默认 AItrain → ~/AItrain
+  remoteDir  String          @default("AItrain") @map("remote_dir") @db.VarChar(128)
+  status     TrainNodeStatus @default(unknown)
+  lastSeenAt DateTime?       @map("last_seen_at")
+  lastError  String?         @map("last_error") @db.Text
+  /// GPU 等探测摘要 JSON
+  metaJson   String?         @map("meta_json") @db.Text
+  createdAt  DateTime        @default(now()) @map("created_at")
+  updatedAt  DateTime        @updatedAt @map("updated_at")
+
+  jobs TrainJob[]
+
+  @@index([host, port, username])
+  @@map("train_nodes")
+}
+
+model TrainJob {
+  id           Int            @id @default(autoincrement())
+  nodeId       Int            @map("node_id")
+  datasetId    Int            @map("dataset_id")
+  createdById  Int?           @map("created_by_id")
+  status       TrainJobStatus @default(pending)
+  /// model/epochs/imgsz/batch 等
+  paramsJson   String         @map("params_json") @db.Text
+  progressJson String?        @map("progress_json") @db.Text
+  logTail      String?        @map("log_tail") @db.LongText
+  /// 相对 UPLOAD_ROOT：train-artifacts/{id}/best.pt
+  artifactPath String?        @map("artifact_path") @db.VarChar(512)
+  error        String?        @db.Text
+  startedAt    DateTime?      @map("started_at")
+  finishedAt   DateTime?      @map("finished_at")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  node TrainNode @relation(fields: [nodeId], references: [id], onDelete: Restrict)
+
+  @@index([nodeId, status])
+  @@index([datasetId])
+  @@index([status])
+  @@map("train_jobs")
+}

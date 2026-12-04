@@ -1,0 +1,14 @@
+node_modules
+client/node_modules
+client/dist
+dist-release
+uploads
+.git
+.cursor
+.env
+.env.local
+*.log
+tmp
+docs
+**/.DS_Store
+*.md

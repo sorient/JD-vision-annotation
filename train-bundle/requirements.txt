@@ -1,0 +1,5 @@
+ultralytics>=8.3.0
+# 注意：仅 pip install ultralytics 常会装到 CPU 版 torch，训练会极慢。
+# 有 NVIDIA GPU 时请另装 CUDA 版，例如：
+#   pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# train.py 会在开训前校验 torch.cuda，不通过则直接失败。

@@ -1,0 +1,19 @@
+node_modules/
+client/node_modules/
+client/dist/
+dist-release/
+uploads/
+.ssh-deploy/
+.env
+.env.local
+.vscode/
+.idea/
+.cursor/
+*.log
+.DS_Store
+server/prisma/*.db
+server/prisma/*.db-journal
+tmp/
+# npm 误生成的空文件
+/client@0.0.0
+/vite

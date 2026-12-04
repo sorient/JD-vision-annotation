@@ -1,0 +1,49 @@
+services:
+  db:
+    image: mariadb:11
+    container_name: jd-vision-annotation-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-jd_vision}
+      MYSQL_USER: ${MYSQL_USER:-jd}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-jdpass}
+    volumes:
+      - jd_vision_mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    # 不映射 3306 到宿主机，避免与本机/其它 MySQL 抢端口；容器内仍用 hostname `db`
+    # 本机 npm run dev 连库时再临时加：ports: ["3306:3306"]
+
+  app:
+    build: .
+    image: jd-vision-annotation:0.1.0
+    container_name: jd-vision-annotation-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql://${MYSQL_USER:-jd}:${MYSQL_PASSWORD:-jdpass}@db:3306/${MYSQL_DATABASE:-jd_vision}
+      DB_HOST: db
+      DB_PORT: "3306"
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      PORT: "3000"
+      UPLOAD_ROOT: /data/uploads
+      SSH_ROOT: /data/ssh
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Junduo123..}
+    volumes:
+      - jd_vision_uploads:/data/uploads
+      - jd_vision_ssh:/data/ssh
+    ports:
+      - "8088:3000"
+
+volumes:
+  jd_vision_mariadb_data:
+  jd_vision_uploads:
+  jd_vision_ssh:
