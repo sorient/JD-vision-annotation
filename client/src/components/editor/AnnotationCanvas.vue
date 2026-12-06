@@ -352,7 +352,7 @@ function findAnnAtImagePoint(p) {
   // 后画的优先
   for (let i = props.annotations.length - 1; i >= 0; i--) {
     const a = props.annotations[i]
-    if (a.type === 'classification') continue
+    if (a.type === 'classification' || a.type === 'background') continue
     if (a.type === 'bbox') {
       const { x, y, w, h } = a.geometry
       if (p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h) return a

@@ -12,7 +12,53 @@ const canWrite = canManageProjects
 
 const groups = ref([])
 const selectedId = ref(null)
+const groupQuery = ref('')
+const labelQuery = ref('')
 const labels = ref([])
+const labelPage = ref(1)
+const labelPageSize = ref(20)
+
+const filteredGroups = computed(() => {
+  const q = groupQuery.value.trim().toLowerCase()
+  if (!q) return groups.value
+  return groups.value.filter((g) => {
+    const name = String(g.name || '').toLowerCase()
+    const desc = String(g.description || '').toLowerCase()
+    return name.includes(q) || desc.includes(q)
+  })
+})
+
+/** 与导出一致：组内按 id 升序 → 0 起 class_id */
+const classIdByLabelId = computed(() => {
+  const sorted = [...labels.value].sort((a, b) => a.id - b.id)
+  return Object.fromEntries(sorted.map((l, i) => [l.id, i]))
+})
+
+const filteredLabels = computed(() => {
+  const q = labelQuery.value.trim().toLowerCase()
+  if (!q) return labels.value
+  const idMap = classIdByLabelId.value
+  return labels.value.filter((l) => {
+    const name = String(l.name || '').toLowerCase()
+    if (name.includes(q)) return true
+    const cid = idMap[l.id]
+    if (cid == null) return false
+    // 精确或前缀匹配类别号，避免搜 "1" 误伤过多时可仍用 includes 对数字串
+    return String(cid).includes(q)
+  })
+})
+
+const pagedLabels = computed(() => {
+  const start = (labelPage.value - 1) * labelPageSize.value
+  return filteredLabels.value.slice(start, start + labelPageSize.value)
+})
+
+function trainClassId(label) {
+  const id = label?.id
+  if (id == null) return '—'
+  const n = classIdByLabelId.value[id]
+  return n == null ? '—' : n
+}
 
 const showCreateGroup = ref(false)
 const showAddLabel = ref(false)
@@ -51,8 +97,31 @@ async function loadLabels() {
 
 watch(selectedId, () => {
   editLabelId.value = null
+  labelQuery.value = ''
+  labelPage.value = 1
   loadLabels()
 })
+
+watch(filteredLabels, (list) => {
+  const maxPage = Math.max(1, Math.ceil(list.length / labelPageSize.value) || 1)
+  if (labelPage.value > maxPage) labelPage.value = maxPage
+})
+
+watch(labelQuery, () => {
+  labelPage.value = 1
+  editLabelId.value = null
+})
+
+function onLabelPageChange(p) {
+  labelPage.value = p
+  editLabelId.value = null
+}
+
+function onLabelPageSizeChange(s) {
+  labelPageSize.value = s
+  labelPage.value = 1
+  editLabelId.value = null
+}
 
 async function createGroup() {
   try {
@@ -202,11 +271,24 @@ onMounted(async () => {
       <aside class="section side-pane">
         <header class="section-head">
           <strong>标签组</strong>
-          <el-tag size="small" type="info">{{ groups.length }}</el-tag>
+          <el-tag size="small" type="info">
+            {{
+              groupQuery.trim()
+                ? `${filteredGroups.length}/${groups.length}`
+                : groups.length
+            }}
+          </el-tag>
         </header>
         <p class="pane-hint">选择一组后，右侧编辑其中的标签。</p>
+        <el-input
+          v-model="groupQuery"
+          clearable
+          size="small"
+          placeholder="搜索标签组名称/描述"
+          class="group-search"
+        />
         <button
-          v-for="g in groups"
+          v-for="g in filteredGroups"
           :key="g.id"
           type="button"
           class="group-card"
@@ -218,7 +300,16 @@ onMounted(async () => {
             {{ g._count?.labels ?? 0 }} 个标签 · {{ g._count?.projects ?? 0 }} 个项目
           </span>
         </button>
-        <el-empty v-if="!groups.length" description="暂无标签组，请先新建" :image-size="56" />
+        <el-empty
+          v-if="!groups.length"
+          description="暂无标签组，请先新建"
+          :image-size="56"
+        />
+        <el-empty
+          v-else-if="!filteredGroups.length"
+          description="无匹配的标签组"
+          :image-size="48"
+        />
       </aside>
 
       <section v-if="selected" class="section main-pane">
@@ -244,9 +335,25 @@ onMounted(async () => {
           <strong>组内标签</strong>
           <span>Label items</span>
         </header>
+        <el-input
+          v-model="labelQuery"
+          clearable
+          size="small"
+          placeholder="搜索名称或训练类别号"
+          class="label-search"
+        />
 
-        <el-table :data="labels" stripe table-layout="auto" empty-text="本组暂无标签，点右上角添加">
-          <el-table-column label="颜色" width="100">
+        <el-table
+          :data="pagedLabels"
+          stripe
+          table-layout="auto"
+          :empty-text="
+            labels.length && labelQuery.trim()
+              ? '无匹配的标签'
+              : '本组暂无标签，点右上角添加'
+          "
+        >
+          <el-table-column label="颜色" width="88">
             <template #default="{ row }">
               <el-popover
                 v-if="editLabelId === row.id"
@@ -265,6 +372,23 @@ onMounted(async () => {
                 <LabelColorPicker v-model="editLabelColor" compact />
               </el-popover>
               <span v-else class="swatch" :style="{ background: row.color }" />
+            </template>
+          </el-table-column>
+          <el-table-column
+            label="训练类别号"
+            width="108"
+            align="center"
+          >
+            <template #header>
+              <el-tooltip
+                content="与 YOLO 导出一致：组内按标签 id 升序的 0 起下标（class_id），对应推理输出类别数字"
+                placement="top"
+              >
+                <span>训练类别号</span>
+              </el-tooltip>
+            </template>
+            <template #default="{ row }">
+              <span class="class-id mono">{{ trainClassId(row) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="名称" min-width="160">
@@ -297,6 +421,18 @@ onMounted(async () => {
             </template>
           </el-table-column>
         </el-table>
+        <div v-if="filteredLabels.length" class="pager-bar">
+          <el-pagination
+            background
+            layout="total, sizes, prev, pager, next"
+            :total="filteredLabels.length"
+            :current-page="labelPage"
+            :page-size="labelPageSize"
+            :page-sizes="[20, 50, 100]"
+            @current-change="onLabelPageChange"
+            @size-change="onLabelPageSizeChange"
+          />
+        </div>
       </section>
 
       <el-empty v-else class="main-pane empty-main" description="请选择或新建一个标签组" />
@@ -430,6 +566,20 @@ onMounted(async () => {
   font-size: 0.75rem;
   line-height: 1.4;
 }
+.group-search {
+  margin-bottom: 0.65rem;
+}
+.label-search {
+  margin: 0 0 0.75rem;
+  max-width: 280px;
+}
+.class-id {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-h);
+}
+.mono {
+  font-family: var(--font-mono);
+}
 .side-pane {
   min-width: 0;
   padding-right: 0.25rem;
@@ -531,6 +681,13 @@ onMounted(async () => {
 .page-sub strong {
   color: var(--text-h);
   font-weight: 600;
+}
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
 }
 @media (max-width: 900px) {
   .labels-layout {

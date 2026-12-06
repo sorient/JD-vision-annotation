@@ -5,11 +5,21 @@ import { ElMessage } from 'element-plus'
 import http from '../api/http'
 import { useAuth } from '../composables/useAuth'
 import { openConfirm } from '../composables/confirmDialog'
+import { useListPager } from '../composables/useListPager'
 
 const router = useRouter()
 const { canManageProjects, isSystemAdmin } = useAuth()
 
 const list = ref([])
+const {
+  page,
+  pageSize,
+  pageSizes,
+  total,
+  paged,
+  onPageChange,
+  onSizeChange,
+} = useListPager(list)
 const name = ref('')
 const description = ref('')
 const creating = ref(false)
@@ -80,7 +90,7 @@ onMounted(load)
         <strong>全部数据集</strong>
         <el-tag size="small" type="info">{{ list.length }}</el-tag>
       </header>
-      <el-table :data="list" stripe empty-text="暂无数据集，点击右上角新建">
+      <el-table :data="paged" stripe empty-text="暂无数据集，点击右上角新建">
         <el-table-column label="名称" min-width="220">
           <template #default="{ row }">
             <div class="name">{{ row.name }}</div>
@@ -109,6 +119,18 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="total > 0" class="pager-bar">
+        <el-pagination
+          background
+          layout="total, sizes, prev, pager, next"
+          :total="total"
+          :current-page="page"
+          :page-size="pageSize"
+          :page-sizes="pageSizes"
+          @current-change="onPageChange"
+          @size-change="onSizeChange"
+        />
+      </div>
     </section>
 
     <el-dialog
@@ -176,5 +198,12 @@ onMounted(load)
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
 }
 </style>

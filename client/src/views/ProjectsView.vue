@@ -7,9 +7,19 @@ import { useAuth } from '../composables/useAuth'
 import { openConfirm } from '../composables/confirmDialog'
 import { statusLabel } from '../composables/imageStatus'
 import { formatTools } from '../composables/toolLabels'
+import { useListPager } from '../composables/useListPager'
 
 const router = useRouter()
 const projects = ref([])
+const {
+  page: projectPage,
+  pageSize: projectPageSize,
+  pageSizes: projectPageSizes,
+  total: projectTotal,
+  paged: pagedProjects,
+  onPageChange: onProjectPageChange,
+  onSizeChange: onProjectPageSizeChange,
+} = useListPager(projects)
 const dash = ref(null)
 const labelGroups = ref([])
 const name = ref('')
@@ -190,7 +200,7 @@ onMounted(load)
       </header>
 
       <el-table
-        :data="projects"
+        :data="pagedProjects"
         stripe
         empty-text="暂无项目，请使用右上角「新建项目」"
         class="projects-table"
@@ -231,6 +241,18 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="projectTotal > 0" class="pager-bar">
+        <el-pagination
+          background
+          layout="total, sizes, prev, pager, next"
+          :total="projectTotal"
+          :current-page="projectPage"
+          :page-size="projectPageSize"
+          :page-sizes="projectPageSizes"
+          @current-change="onProjectPageChange"
+          @size-change="onProjectPageSizeChange"
+        />
+      </div>
     </section>
 
     <el-dialog
@@ -459,6 +481,13 @@ onMounted(load)
   color: var(--text-muted);
   font-size: 0.78rem;
   line-height: 1.45;
+}
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
 }
 @media (max-width: 960px) {
   .metrics-row {

@@ -4,10 +4,20 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '../api/http'
 import { statusLabel } from '../composables/imageStatus'
+import { useListPager } from '../composables/useListPager'
 
 const router = useRouter()
 const rows = ref([])
 const loading = ref(true)
+const {
+  page,
+  pageSize,
+  pageSizes,
+  total,
+  paged,
+  onPageChange,
+  onSizeChange,
+} = useListPager(rows)
 
 async function load() {
   loading.value = true
@@ -43,7 +53,7 @@ onMounted(load)
     </header>
 
     <el-card shadow="never" v-loading="loading">
-      <el-table :data="rows" stripe empty-text="当前没有待处理任务">
+      <el-table :data="paged" stripe empty-text="当前没有待处理任务">
         <el-table-column prop="projectName" label="项目" min-width="140" />
         <el-table-column prop="originalName" label="图片" min-width="180" show-overflow-tooltip />
         <el-table-column label="状态" width="120">
@@ -66,6 +76,28 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="total > 0" class="pager-bar">
+        <el-pagination
+          background
+          layout="total, sizes, prev, pager, next"
+          :total="total"
+          :current-page="page"
+          :page-size="pageSize"
+          :page-sizes="pageSizes"
+          @current-change="onPageChange"
+          @size-change="onSizeChange"
+        />
+      </div>
     </el-card>
   </div>
 </template>
+
+<style scoped>
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
+}
+</style>

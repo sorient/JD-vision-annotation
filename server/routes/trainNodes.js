@@ -8,6 +8,7 @@ const {
   testNodeConnection,
   fetchNodeMetrics,
 } = require('../lib/sshTrain');
+const { jobGpuSlots, nodeGpuCapacity } = require('../lib/gpuSlots');
 
 const router = express.Router();
 const canAdmin = requireRoles('admin', 'manager');
@@ -20,7 +21,10 @@ function parseMeta(raw) {
   }
 }
 
-function serializeNode(n, { runningJobId } = {}) {
+function serializeNode(n, { runningJobIds = [], usedGpuSlots = 0 } = {}) {
+  const capacity = nodeGpuCapacity(n);
+  const used = usedGpuSlots;
+  const free = Math.max(0, capacity - used);
   return {
     id: n.id,
     name: n.name,
@@ -34,7 +38,12 @@ function serializeNode(n, { runningJobId } = {}) {
     meta: parseMeta(n.metaJson),
     createdAt: n.createdAt,
     updatedAt: n.updatedAt,
-    runningJobId: runningJobId ?? null,
+    /** @deprecated 兼容旧前端：取第一个活跃任务 */
+    runningJobId: runningJobIds[0] ?? null,
+    runningJobIds,
+    gpuCapacity: capacity,
+    usedGpuSlots: used,
+    freeGpuSlots: free,
   };
 }
 
@@ -44,10 +53,22 @@ router.get('/', async (_req, res) => {
   const nodes = await prisma.trainNode.findMany({ orderBy: { id: 'asc' } });
   const active = await prisma.trainJob.findMany({
     where: { status: { in: ['pending', 'syncing', 'running', 'cancelling'] } },
-    select: { id: true, nodeId: true },
+    select: { id: true, nodeId: true, paramsJson: true },
   });
-  const byNode = Object.fromEntries(active.map((j) => [j.nodeId, j.id]));
-  return res.json(nodes.map((n) => serializeNode(n, { runningJobId: byNode[n.id] || null })));
+  const byNode = {};
+  for (const j of active) {
+    if (!byNode[j.nodeId]) byNode[j.nodeId] = { ids: [], used: 0 };
+    byNode[j.nodeId].ids.push(j.id);
+    byNode[j.nodeId].used += jobGpuSlots(j.paramsJson);
+  }
+  return res.json(
+    nodes.map((n) =>
+      serializeNode(n, {
+        runningJobIds: byNode[n.id]?.ids || [],
+        usedGpuSlots: byNode[n.id]?.used || 0,
+      })
+    )
+  );
 });
 
 router.post('/', canAdmin, async (req, res) => {
@@ -168,15 +189,18 @@ router.get('/:id/metrics', async (req, res) => {
   if (!node) return res.status(404).json({ error: '节点不存在' });
   try {
     const metrics = await fetchNodeMetrics(node);
-    const active = await prisma.trainJob.findFirst({
+    const activeJobs = await prisma.trainJob.findMany({
       where: { nodeId: id, status: { in: ['pending', 'syncing', 'running', 'cancelling'] } },
-      select: { id: true, status: true, datasetId: true },
+      select: { id: true, status: true, datasetId: true, paramsJson: true },
     });
+    const usedGpuSlots = activeJobs.reduce((s, j) => s + jobGpuSlots(j.paramsJson), 0);
+    const capacity = Math.max(nodeGpuCapacity({ meta: { gpus: metrics.gpus } }), nodeGpuCapacity(node));
+    const busy = activeJobs.length > 0;
     await prisma.trainNode.update({
       where: { id },
       data: {
         lastSeenAt: new Date(),
-        status: active ? 'busy' : 'online',
+        status: busy ? 'busy' : 'online',
         lastError: null,
         metaJson: JSON.stringify({
           ...(parseMeta(node.metaJson) || {}),
@@ -186,7 +210,22 @@ router.get('/:id/metrics', async (req, res) => {
         }),
       },
     });
-    return res.json({ ...metrics, busy: Boolean(active), runningJob: active });
+    return res.json({
+      ...metrics,
+      busy,
+      runningJob: activeJobs[0]
+        ? { id: activeJobs[0].id, status: activeJobs[0].status, datasetId: activeJobs[0].datasetId }
+        : null,
+      runningJobs: activeJobs.map((j) => ({
+        id: j.id,
+        status: j.status,
+        datasetId: j.datasetId,
+        gpuCount: jobGpuSlots(j.paramsJson),
+      })),
+      gpuCapacity: capacity,
+      usedGpuSlots,
+      freeGpuSlots: Math.max(0, capacity - usedGpuSlots),
+    });
   } catch (e) {
     await prisma.trainNode.update({
       where: { id },

@@ -226,6 +226,9 @@ model TrainJob {
   /// 相对 UPLOAD_ROOT：train-artifacts/{id}/best.pt
   artifactPath String?        @map("artifact_path") @db.VarChar(512)
   error        String?        @db.Text
+  /// 非空表示已归档（保留权重，清空未归档时跳过）
+  archivedAt   DateTime?      @map("archived_at")
+  archiveNote  String?        @map("archive_note") @db.Text
   startedAt    DateTime?      @map("started_at")
   finishedAt   DateTime?      @map("finished_at")
   createdAt    DateTime       @default(now()) @map("created_at")
@@ -236,5 +239,6 @@ model TrainJob {
   @@index([nodeId, status])
   @@index([datasetId])
   @@index([status])
+  @@index([archivedAt])
   @@map("train_jobs")
 }

@@ -4,6 +4,7 @@ export const TOOL_LABELS = {
   bbox: '矩形框',
   polygon: '多边形',
   brush: '画笔',
+  background: '无目标',
 }
 
 export function toolLabel(type) {

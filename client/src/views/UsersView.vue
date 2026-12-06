@@ -4,11 +4,21 @@ import { ElMessage } from 'element-plus'
 import http from '../api/http'
 import { ROLES, roleLabel, useAuth } from '../composables/useAuth'
 import { openConfirm } from '../composables/confirmDialog'
+import { useListPager } from '../composables/useListPager'
 
 const { user: me } = useAuth()
 const myId = computed(() => me.value?.id)
 
 const users = ref([])
+const {
+  page,
+  pageSize,
+  pageSizes,
+  total,
+  paged,
+  onPageChange,
+  onSizeChange,
+} = useListPager(users)
 const username = ref('')
 const password = ref('')
 const role = ref('annotator')
@@ -126,7 +136,7 @@ onMounted(load)
 
     <el-card shadow="never">
       <template #header>账号列表</template>
-      <el-table :data="users" stripe>
+      <el-table :data="paged" stripe empty-text="暂无账号">
         <el-table-column prop="id" label="ID" width="70" />
         <el-table-column prop="username" label="用户名" min-width="140" />
         <el-table-column label="角色" min-width="120">
@@ -141,6 +151,18 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="total > 0" class="pager-bar">
+        <el-pagination
+          background
+          layout="total, sizes, prev, pager, next"
+          :total="total"
+          :current-page="page"
+          :page-size="pageSize"
+          :page-sizes="pageSizes"
+          @current-change="onPageChange"
+          @size-change="onSizeChange"
+        />
+      </div>
     </el-card>
 
     <el-dialog v-model="editVisible" title="编辑账号" width="420px" destroy-on-close>
@@ -161,3 +183,13 @@ onMounted(load)
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.pager-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
+}
+</style>

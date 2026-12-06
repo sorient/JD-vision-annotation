@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS train_jobs (
   log_tail LONGTEXT NULL,
   artifact_path VARCHAR(512) NULL,
   error TEXT NULL,
+  archived_at DATETIME(3) NULL,
+  archive_note TEXT NULL,
   started_at DATETIME(3) NULL,
   finished_at DATETIME(3) NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -138,5 +140,6 @@ CREATE TABLE IF NOT EXISTS train_jobs (
   INDEX train_jobs_node_id_status_idx (node_id, status),
   INDEX train_jobs_dataset_id_idx (dataset_id),
   INDEX train_jobs_status_idx (status),
+  INDEX train_jobs_archived_at_idx (archived_at),
   CONSTRAINT train_jobs_node_id_fkey FOREIGN KEY (node_id) REFERENCES train_nodes(id) ON DELETE RESTRICT
 );

@@ -14,6 +14,7 @@
     "db:migrate-labels": "node server/scripts/migrate-label-groups.js",
     "db:setup": "npm run db:generate && npm run db:migrate-labels && npm run db:push && npm run db:seed",
     "import:voc2007": "node server/scripts/import-voc2007.js",
+    "import:coco-seg": "node server/scripts/import-coco-seg.js",
     "start": "node server/index.js"
   },
   "repository": {

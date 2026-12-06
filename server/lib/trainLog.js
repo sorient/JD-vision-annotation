@@ -1,8 +1,20 @@
+function isProgressLine(line) {
+  return (
+    /\d+\s*%/.test(line) &&
+    (/it\/s/i.test(line) || /[━─╸═\-|]{3,}/.test(line) || /\d+\s*\/\s*\d+/.test(line))
+  );
+}
+
+function progressLineKey(line) {
+  const m = String(line).match(/^(.{0,48}?)(?:\s+\d+\s*%|\s+\d+\s*\/\s*\d+)/);
+  return (m && m[1] ? m[1] : 'progress').replace(/\s+/g, ' ').trim() || 'progress';
+}
+
 /**
  * 清洗 Ultralytics / tqdm 写入 train.log 的噪声：
  * ANSI 色码、\r 行内刷新、连续进度条刷屏。
  */
-function sanitizeTrainLog(raw, { maxChars = 12000 } = {}) {
+function sanitizeTrainLog(raw, { maxChars = 48000, maxLines = 0 } = {}) {
   if (raw == null) return '';
   let s = String(raw);
   // CSI / OSC / 残余 ESC
@@ -21,12 +33,8 @@ function sanitizeTrainLog(raw, { maxChars = 12000 } = {}) {
   const out = [];
   let lastProgressKey = null;
   for (const line of lines) {
-    const isProgress =
-      /\d+\s*%/.test(line) &&
-      (/it\/s/i.test(line) || /[━─╸═\-|]{3,}/.test(line) || /\d+\s*\/\s*\d+/.test(line));
-    if (isProgress) {
-      const m = line.match(/^(.{0,48}?)(?:\s+\d+\s*%|\s+\d+\s*\/\s*\d+)/);
-      const key = (m && m[1] ? m[1] : 'progress').replace(/\s+/g, ' ').trim() || 'progress';
+    if (isProgressLine(line)) {
+      const key = progressLineKey(line);
       if (lastProgressKey === key && out.length) {
         out[out.length - 1] = line;
         continue;
@@ -45,16 +53,20 @@ function sanitizeTrainLog(raw, { maxChars = 12000 } = {}) {
   }
 
   // 压缩多余空行
-  let text = out
+  let cleaned = out
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-  if (maxChars > 0 && text.length > maxChars) {
-    text = text.slice(-maxChars);
-    const cut = text.indexOf('\n');
-    if (cut > 0 && cut < 200) text = text.slice(cut + 1);
+  if (maxChars > 0 && cleaned.length > maxChars) {
+    cleaned = cleaned.slice(-maxChars);
+    const cut = cleaned.indexOf('\n');
+    if (cut > 0 && cut < 200) cleaned = cleaned.slice(cut + 1);
   }
-  return text;
+  if (maxLines > 0) {
+    const arr = cleaned.split('\n');
+    if (arr.length > maxLines) cleaned = arr.slice(-maxLines).join('\n');
+  }
+  return cleaned;
 }
 
 module.exports = { sanitizeTrainLog };

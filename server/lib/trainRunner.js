@@ -2,10 +2,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { prisma } = require('./prisma');
-const { writeYoloDatasetToDir } = require('./exportFormats');
+const {
+  writeYoloDatasetToDir,
+  writeYoloSegDatasetToDir,
+  writeYoloClsDatasetToDir,
+} = require('./exportFormats');
 const { ensureDir, trainArtifactDir, UPLOAD_ROOT } = require('./paths');
 const {
   uploadLocalDir,
+  uploadLocalFile,
   startRemoteTrain,
   readRemoteStatus,
   cancelRemoteTrain,
@@ -14,6 +19,7 @@ const {
   syncTrainBundle,
   ensureRemotePythonDeps,
 } = require('./sshTrain');
+const { jobGpuSlots, nodeGpuCapacity, sumUsedGpuSlots } = require('./gpuSlots');
 
 const ACTIVE = new Set(['pending', 'syncing', 'running', 'cancelling']);
 let pollTimer = null;
@@ -60,6 +66,23 @@ async function runJobPipeline(jobId) {
 
   const tmpRoot = path.join(os.tmpdir(), 'jd-train', String(jobId));
   try {
+    const params = parseJson(job.paramsJson, {});
+    const needSlots = jobGpuSlots(params);
+    const capacity = nodeGpuCapacity(job.node);
+    const used = await sumUsedGpuSlots(prisma, job.nodeId, { excludeJobId: jobId });
+    if (needSlots > capacity || used + needSlots > capacity) {
+      await prisma.trainJob.update({
+        where: { id: jobId },
+        data: {
+          status: 'failed',
+          error: `GPU 卡槽不足：已用 ${used}/${capacity}，本任务需 ${needSlots} 卡`,
+          finishedAt: new Date(),
+        },
+      });
+      await releaseNodeIfIdle(job.nodeId);
+      return;
+    }
+
     await prisma.trainJob.update({
       where: { id: jobId },
       data: { status: 'syncing', error: null, startedAt: new Date() },
@@ -71,22 +94,69 @@ async function runJobPipeline(jobId) {
 
     const { labels, images } = await loadDatasetForYolo(job.datasetId);
     ensureDir(tmpRoot);
-    const params = parseJson(job.paramsJson, {});
-    const { imageCount, boxCount, trainCount, valCount } = writeYoloDatasetToDir({
-      labels,
-      images,
-      outDir: tmpRoot,
-      valRatio: params.valRatio,
-      seed: params.seed,
-    });
-    if (!imageCount) throw new Error('导出后无可用图片');
-    if (!boxCount) throw new Error('数据集中没有 bbox 标注，无法进行 YOLO 检测训练');
+    const task = String(params.task || 'detect').toLowerCase();
+
+    let exportStats;
+    if (task === 'segment') {
+      exportStats = await writeYoloSegDatasetToDir({
+        labels,
+        images,
+        outDir: tmpRoot,
+        valRatio: params.valRatio,
+        seed: params.seed,
+      });
+      if (!exportStats.imageCount) throw new Error('导出后无可用图片');
+      if (!exportStats.segCount) {
+        throw new Error('数据集中没有多边形/可用画笔掩码，无法进行 YOLO 实例分割训练');
+      }
+    } else if (task === 'classify') {
+      exportStats = writeYoloClsDatasetToDir({
+        labels,
+        images,
+        outDir: tmpRoot,
+        valRatio: params.valRatio,
+        seed: params.seed,
+      });
+      if (!exportStats.clsCount) {
+        throw new Error('数据集中没有图像分类标注，无法进行 YOLO 分类训练');
+      }
+    } else {
+      exportStats = writeYoloDatasetToDir({
+        labels,
+        images,
+        outDir: tmpRoot,
+        valRatio: params.valRatio,
+        seed: params.seed,
+      });
+      if (!exportStats.imageCount) throw new Error('导出后无可用图片');
+      if (!exportStats.boxCount) {
+        throw new Error('数据集中没有 bbox 标注，无法进行 YOLO 检测训练');
+      }
+    }
+
+    const {
+      imageCount,
+      boxCount,
+      segCount,
+      clsCount,
+      negCount,
+      trainCount,
+      valCount,
+    } = exportStats;
 
     // 每次开训前同步 train-bundle，避免远端脚本缺参（如 --patience）仍显示「训练中」
     await prisma.trainJob.update({
       where: { id: jobId },
       data: {
-        progressJson: JSON.stringify({ message: 'syncing train scripts', imageCount, boxCount }),
+        progressJson: JSON.stringify({
+          message: 'syncing train scripts',
+          task,
+          imageCount,
+          boxCount,
+          segCount,
+          clsCount,
+          negCount,
+        }),
       },
     });
     await syncTrainBundle(job.node);
@@ -96,15 +166,53 @@ async function runJobPipeline(jobId) {
       data: {
         progressJson: JSON.stringify({
           message: 'ensuring python deps (ultralytics)',
+          task,
           imageCount,
           boxCount,
+          segCount,
+          clsCount,
+          negCount,
         }),
       },
     });
     await ensureRemotePythonDeps(job.node);
 
     await uploadLocalDir(job.node, tmpRoot, `data/${jobId}`);
-    await startRemoteTrain(job.node, { jobId, params });
+
+    let remoteWeightsRel = null;
+    const baseJobId = Number(params.baseJobId) || 0;
+    if (baseJobId > 0) {
+      const base = await prisma.trainJob.findUnique({ where: { id: baseJobId } });
+      if (!base?.artifactPath) {
+        throw new Error(`起始权重任务 #${baseJobId} 不存在或尚无权重文件`);
+      }
+      const absPt = path.join(UPLOAD_ROOT, base.artifactPath);
+      if (!fs.existsSync(absPt)) {
+        throw new Error(`起始权重文件缺失：任务 #${baseJobId}`);
+      }
+      remoteWeightsRel = `weights/base-${baseJobId}.pt`;
+      await prisma.trainJob.update({
+        where: { id: jobId },
+        data: {
+          progressJson: JSON.stringify({
+            message: `uploading base weights from job #${baseJobId}`,
+            task,
+            baseJobId,
+            imageCount,
+            boxCount,
+            segCount,
+            clsCount,
+            negCount,
+          }),
+        },
+      });
+      await uploadLocalFile(job.node, absPt, remoteWeightsRel);
+    }
+
+    await startRemoteTrain(job.node, {
+      jobId,
+      params: { ...params, task, remoteWeightsRel: remoteWeightsRel || undefined },
+    });
 
     // 启动后短暂探测：参数错误等会立刻退出，勿长期停在 running
     await new Promise((r) => setTimeout(r, 2000));
@@ -129,8 +237,12 @@ async function runJobPipeline(jobId) {
         logTail: bootLog || null,
         progressJson: JSON.stringify({
           message: 'training started',
+          task,
           imageCount,
           boxCount,
+          segCount,
+          clsCount,
+          negCount,
           trainCount,
           valCount,
         }),

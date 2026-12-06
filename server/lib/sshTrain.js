@@ -137,16 +137,111 @@ async function remoteMkdirp(sftp, remotePath) {
   }
 }
 
-function sftpUploadFile(sftp, localPath, remotePath) {
+function sftpUnlink(sftp, remotePath) {
   return new Promise((resolve, reject) => {
-    sftp.fastPut(localPath, remotePath, (err) => (err ? reject(err) : resolve()));
+    sftp.unlink(remotePath, (err) => (err ? reject(err) : resolve()));
   });
+}
+
+function sftpPutOnce(sftp, localPath, remotePath) {
+  return new Promise((resolve, reject) => {
+    // createWriteStream 比 fastPut 更容易覆盖已有文件，且错误更贴路径
+    const rs = fs.createReadStream(localPath);
+    const ws = sftp.createWriteStream(remotePath);
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const ok = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    ws.on('close', ok);
+    ws.on('finish', ok);
+    ws.on('error', (err) => fail(err));
+    rs.on('error', (err) => fail(err));
+    rs.pipe(ws);
+  });
+}
+
+async function sftpUploadFile(sftp, localPath, remotePath) {
+  let existing = null;
+  try {
+    existing = await sftpLstat(sftp, remotePath);
+  } catch {
+    /* 不存在 */
+  }
+  if (existing?.isDirectory()) {
+    throw new Error(`${remotePath} 在远端是目录，无法上传同名文件`);
+  }
+  try {
+    await sftpPutOnce(sftp, localPath, remotePath);
+    return;
+  } catch (e1) {
+    // 常见：旧文件只读/属主不对 → 先删再写（含旧软链文件）
+    try {
+      if (existing) await sftpUnlink(sftp, remotePath);
+      await sftpPutOnce(sftp, localPath, remotePath);
+      return;
+    } catch (e2) {
+      const tip = e2.message || String(e2);
+      throw new Error(
+        `上传 ${remotePath} 失败: ${tip}` +
+          (existing
+            ? `（远端已有该路径，类型=${existing.isSymbolicLink?.() ? '软链' : existing.isFile?.() ? '文件' : '其他'}；请检查属主/写权限：ls -la ${remotePath}）`
+            : `（请检查目录写权限与磁盘：ls -ld $(dirname ${remotePath}) && df -h）`)
+      );
+    }
+  }
 }
 
 function sftpStat(sftp, remotePath) {
   return new Promise((resolve, reject) => {
     sftp.stat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)));
   });
+}
+
+function sftpLstat(sftp, remotePath) {
+  return new Promise((resolve, reject) => {
+    sftp.lstat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)));
+  });
+}
+
+function sftpMkdir(sftp, remotePath) {
+  return new Promise((resolve, reject) => {
+    sftp.mkdir(remotePath, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+/**
+ * 确保 ~/AItrain 及 data/runs/jobs 可用。
+ * 已存在的目录或软链一律保留（不删、不重建）。
+ */
+async function ensureRemoteAitrainLayout(sftp, remoteRoot) {
+  await remoteMkdirp(sftp, remoteRoot);
+  for (const name of ['data', 'runs', 'jobs']) {
+    const p = `${remoteRoot.replace(/\/$/, '')}/${name}`;
+    try {
+      await sftpLstat(sftp, p);
+      // 已存在（目录 / 文件 / 软链）→ 尊重用户配置
+      continue;
+    } catch {
+      /* missing */
+    }
+    try {
+      await sftpMkdir(sftp, p);
+    } catch (e) {
+      // 竞态或已存在
+      try {
+        await sftpLstat(sftp, p);
+      } catch {
+        throw new Error(`无法创建远端目录 ${p}: ${e.message || e}`);
+      }
+    }
+  }
 }
 
 function sftpReadFile(sftp, remotePath) {
@@ -172,6 +267,7 @@ async function uploadDirRecursive(sftp, localDir, remoteDir, { excludeNames = []
   for (const ent of entries) {
     if (excludeNames.includes(ent.name)) continue;
     if (ent.name === '.' || ent.name === '..') continue;
+    if (ent.name.endsWith('.pyc') || ent.name === '.DS_Store') continue;
     const lp = path.join(localDir, ent.name);
     const rp = `${remoteDir.replace(/\/$/, '')}/${ent.name}`;
     if (ent.isDirectory()) {
@@ -212,21 +308,29 @@ async function bootstrapNode({ host, port, username, password, remoteDir = 'AItr
   const conn = await connectSsh({ host, port, username, password });
   try {
     const pub = keys.publicKey.replace(/\n/g, '').trim();
-    const setupCmd = [
-      'set -e',
-      'mkdir -p ~/.ssh',
-      'chmod 700 ~/.ssh',
-      `touch ~/.ssh/authorized_keys`,
-      'chmod 600 ~/.ssh/authorized_keys',
-      // append key if missing
-      `grep -qxF '${pub.replace(/'/g, `'\\''`)}' ~/.ssh/authorized_keys || echo '${pub.replace(/'/g, `'\\''`)}' >> ~/.ssh/authorized_keys`,
-      `mkdir -p ~/${remoteDir}/data ~/${remoteDir}/runs ~/${remoteDir}/jobs`,
-      'python3 --version || true',
-      'nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true',
-    ].join(' && ');
-    const { code, stdout, stderr } = await execCommand(conn, `bash -lc ${JSON.stringify(setupCmd)}`, {
-      timeoutMs: 60000,
-    });
+    const pubQ = pub.replace(/'/g, `'\\''`);
+    const { code, stdout, stderr } = await execBashScript(
+      conn,
+      [
+        'set -e',
+        'mkdir -p ~/.ssh',
+        'chmod 700 ~/.ssh',
+        'touch ~/.ssh/authorized_keys',
+        'chmod 600 ~/.ssh/authorized_keys',
+        `grep -qxF '${pubQ}' ~/.ssh/authorized_keys || echo '${pubQ}' >> ~/.ssh/authorized_keys`,
+        `REMOTE_DIR=${JSON.stringify(remoteDir)}`,
+        'mkdir -p "$HOME/$REMOTE_DIR"',
+        'for d in data runs jobs; do',
+        '  p="$HOME/$REMOTE_DIR/$d"',
+        '  if [ -d "$p" ] || [ -L "$p" ]; then continue; fi',
+        '  if [ -e "$p" ]; then echo "CONFLICT:$p" >&2; exit 1; fi',
+        '  mkdir -p "$p"',
+        'done',
+        'python3 --version || true',
+        'nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true',
+      ].join('\n'),
+      { timeoutMs: 60000 }
+    );
     if (code !== 0) {
       throw new Error(`开通失败: ${stderr || stdout || `exit ${code}`}`);
     }
@@ -273,15 +377,45 @@ function parseProbeOutput(stdout) {
 }
 
 async function syncTrainBundle(node) {
+  if (!fs.existsSync(TRAIN_BUNDLE_DIR)) {
+    throw new Error(
+      `应用侧训练脚本目录不存在: ${TRAIN_BUNDLE_DIR}（请确认镜像/热更新已包含 train-bundle，或 docker cp 进容器 /app/train-bundle）`
+    );
+  }
+  const localFiles = fs
+    .readdirSync(TRAIN_BUNDLE_DIR)
+    .filter((n) => !['__pycache__', '.venv', 'data', 'runs', 'jobs'].includes(n));
+  if (!localFiles.length) {
+    throw new Error(`训练脚本目录为空: ${TRAIN_BUNDLE_DIR}`);
+  }
+
   return withConnection(node, async (conn) => {
     const home = await resolveHome(conn);
     const remoteRoot = `${home}/${node.remoteDir || 'AItrain'}`;
-    await execCommand(
-      conn,
-      `bash -lc ${JSON.stringify(`mkdir -p ${remoteRoot}/data ${remoteRoot}/runs ${remoteRoot}/jobs`)}`
-    );
-    const sftp = await getSftp(conn);
-    await uploadDirRecursive(sftp, TRAIN_BUNDLE_DIR, remoteRoot);
+    let sftp;
+    try {
+      sftp = await getSftp(conn);
+    } catch (e) {
+      throw new Error(
+        `SFTP 不可用（测试只走 SSH 命令，同步必须 SFTP）: ${e.message || e}。请检查训练机 sshd_config 的 Subsystem sftp`
+      );
+    }
+    try {
+      await ensureRemoteAitrainLayout(sftp, remoteRoot);
+    } catch (e) {
+      throw new Error(`无法准备远端目录 ${remoteRoot}: ${e.message || e}`);
+    }
+    try {
+      await uploadDirRecursive(sftp, TRAIN_BUNDLE_DIR, remoteRoot);
+    } catch (e) {
+      const msg = e.message || String(e);
+      throw new Error(
+        `上传 train-bundle → ${remoteRoot} 失败: ${msg}` +
+          (msg === 'Failure' || /failure/i.test(msg)
+            ? '（常见原因：目录无写权限、磁盘满、或远端同名路径是目录/只读）'
+            : '')
+      );
+    }
     const probe = await execCommand(
       conn,
       `bash -lc ${JSON.stringify(
@@ -367,6 +501,25 @@ async function uploadLocalDir(node, localDir, remoteRelUnderAItrain) {
   });
 }
 
+/** 上传单文件到 ~/AItrain/{remoteRel}（如 weights/base-12.pt） */
+async function uploadLocalFile(node, localPath, remoteRelUnderAItrain) {
+  return withConnection(node, async (conn) => {
+    const home = await resolveHome(conn);
+    const rd = node.remoteDir || 'AItrain';
+    const rel = String(remoteRelUnderAItrain || '')
+      .replace(/^\/+/, '')
+      .replace(/\\/g, '/');
+    if (!rel || rel.includes('..')) {
+      throw new Error('非法远端权重路径');
+    }
+    const remotePath = `${home}/${rd}/${rel}`.replace(/\/+/g, '/');
+    const sftp = await getSftp(conn);
+    await remoteMkdirp(sftp, remotePath.replace(/\/[^/]+$/, ''));
+    await sftpUploadFile(sftp, localPath, remotePath);
+    return remotePath;
+  });
+}
+
 async function uploadDirAll(sftp, localDir, remoteDir) {
   await remoteMkdirp(sftp, remoteDir);
   const entries = fs.readdirSync(localDir, { withFileTypes: true });
@@ -411,48 +564,74 @@ async function ensureRemotePythonDeps(node, { force = false } = {}) {
   return withConnection(node, async (conn) => {
     const rd = node.remoteDir || 'AItrain';
     await pushTrainPy(conn, node);
+    // 不用 exec > >(tee)：在 bash -l + 管道下常导致 exit≠0，把 DEPS_OK 误报成失败
+    // ultralytics 已装也不能提前返回：常见是 CPU 版 torch，开训必挂
     const inner = `
 set -e
 cd "$HOME/${rd}"
 mkdir -p jobs
 LOG="$HOME/${rd}/jobs/deps-install.log"
-exec > >(tee -a "$LOG") 2>&1
-echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps start force=${force ? '1' : '0'} ========"
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "训练机未安装 python3" >&2
-  exit 41
-fi
-if [ ! -x .venv/bin/python ]; then
-  echo "[deps] creating venv..."
-  python3 -m venv .venv
-fi
-PY=.venv/bin/python
-if [ "${force ? '1' : '0'}" != "1" ] && "$PY" -c "import ultralytics" 2>/dev/null; then
+run() {
+  set -e
+  echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps start force=${force ? '1' : '0'} ========"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "训练机未安装 python3" >&2
+    return 41
+  fi
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "未找到 nvidia-smi，本机无可用 NVIDIA 驱动/GPU，无法训练" >&2
+    return 44
+  fi
+  nvidia-smi -L || true
+  if [ ! -x .venv/bin/python ]; then
+    echo "[deps] creating venv..."
+    python3 -m venv .venv
+  fi
+  PY=.venv/bin/python
+  need_ultralytics=1
+  need_cuda_torch=1
+  if [ "${force ? '1' : '0'}" != "1" ]; then
+    if "$PY" -c "import ultralytics" 2>/dev/null; then
+      need_ultralytics=0
+    fi
+    if "$PY" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+      need_cuda_torch=0
+    fi
+  fi
+  if [ "\$need_ultralytics" = "1" ] || [ "\$need_cuda_torch" = "1" ]; then
+    echo "[deps] need_ultralytics=\$need_ultralytics need_cuda_torch=\$need_cuda_torch"
+    "$PY" -m pip install -U pip setuptools wheel
+  fi
+  if [ "\$need_ultralytics" = "1" ]; then
+    echo "[deps] installing ultralytics..."
+    if [ -f requirements.txt ]; then
+      "$PY" -m pip install -r requirements.txt
+    else
+      "$PY" -m pip install "ultralytics>=8.3.0"
+    fi
+  fi
+  if ! "$PY" -c "import ultralytics" 2>/dev/null; then
+    echo "无法 import ultralytics，请检查网络/pip 源" >&2
+    return 43
+  fi
+  if [ "\$need_cuda_torch" = "1" ]; then
+    echo "[deps] 安装/覆盖为 CUDA 版 torch (cu124)..."
+    "$PY" -m pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu124
+  fi
+  "$PY" -c "import torch; print('torch', torch.__version__, 'cuda_build', getattr(torch.version,'cuda',None), 'cuda_available', torch.cuda.is_available())"
+  if ! "$PY" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+    echo "torch.cuda.is_available() 仍为 False。请检查：驱动、CUDA 与 torch 是否匹配；或手动: \$HOME/${rd}/.venv/bin/pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu124" >&2
+    return 45
+  fi
   echo DEPS_OK
   "$PY" -c "import ultralytics; print('ultralytics', getattr(ultralytics, '__version__', '?'))"
-  echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps already ok ========"
-  exit 0
-fi
-echo "[deps] installing requirements (ultralytics/torch)..."
-"$PY" -m pip install -U pip setuptools wheel
-if [ -f requirements.txt ]; then
-  "$PY" -m pip install -r requirements.txt
-else
-  "$PY" -m pip install "ultralytics>=8.3.0"
-fi
-if ! "$PY" -c "import ultralytics" 2>/dev/null; then
-  echo "安装后仍无法 import ultralytics，请检查网络/pip 源或手动安装 CUDA 版 torch" >&2
-  exit 43
-fi
-# 若装到 CPU 版 torch，训练会极慢；尝试补装常见 CUDA 12.4 轮子（失败不阻断，由 train.py 硬失败提示）
-if ! "$PY" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
-  echo "[deps] WARNING: torch.cuda.is_available()=False，尝试安装 CUDA 版 torch (cu124)..."
-  "$PY" -m pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu124 || true
-fi
-"$PY" -c "import torch; print('torch', torch.__version__, 'cuda_build', getattr(torch.version,'cuda',None), 'cuda_available', torch.cuda.is_available())"
-echo DEPS_OK
-"$PY" -c "import ultralytics; print('ultralytics', getattr(ultralytics, '__version__', '?'))"
-echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps done ========"
+  echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps done ========"
+  return 0
+}
+set +e
+run 2>&1 | tee -a "$LOG"
+ec=\${PIPESTATUS[0]}
+exit \$ec
 `;
     console.log(
       `[sshTrain] ensure-deps on ${node.host}:${node.port || 22} (~/${rd}) force=${Boolean(force)}`
@@ -460,49 +639,58 @@ echo "======== $(date -Iseconds 2>/dev/null || date) ensure-deps done ========"
     const { code, stdout, stderr } = await execBashScript(conn, inner, {
       timeoutMs: 45 * 60 * 1000,
     });
-    if (code !== 0) {
-      console.error(
-        `[sshTrain] ensure-deps failed on ${node.host}:`,
-        (stderr || stdout || '').slice(-500)
-      );
-      throw new Error(
-        (stderr || stdout || '远端 Python 依赖安装失败').slice(-1200)
-      );
+    const text = String(stdout || stderr || '').trim();
+    // 输出已含 DEPS_OK 时，忽略 tee/管道导致的假失败码
+    if (code !== 0 && !/\bDEPS_OK\b/.test(text)) {
+      console.error(`[sshTrain] ensure-deps failed on ${node.host}:`, text.slice(-500));
+      throw new Error((text || '远端 Python 依赖安装失败').slice(-1200));
     }
     console.log(`[sshTrain] ensure-deps ok on ${node.host}`);
-    return { ok: true, raw: String(stdout || '').trim() };
+    return { ok: true, raw: text };
   });
 }
 
 async function startRemoteTrain(node, { jobId, params }) {
-  // 缺 ultralytics 时先装依赖（首次可能数分钟～十几分钟）
-  await ensureRemotePythonDeps(node);
-
+  // 依赖由 trainRunner 在开训前 ensure；此处不再重复调用
   return withConnection(node, async (conn) => {
     const rd = node.remoteDir || 'AItrain';
-    const model = params.model || 'yolo11n.pt';
-    const epochs = Number(params.epochs) || 100;
+    // 官方名如 yolo11m.pt，或已上传的相对路径 weights/base-12.pt
+    const model = String(params.remoteWeightsRel || params.model || 'yolo11n.pt').replace(
+      /"/g,
+      ''
+    );
+    const task = String(params.task || 'detect').toLowerCase();
+    const epochs = Number(params.epochs) || 500;
     const imgsz = Number(params.imgsz) || 640;
     const batch = Number(params.batch) || 16;
     const patience = Number(params.patience ?? 50);
     const workers = Number(params.workers ?? 4);
+    const gpuCount = Math.min(8, Math.max(1, Number(params.gpuCount) || 1));
 
     await pushTrainPy(conn, node);
 
     const inner = `
 set -e
 cd "$HOME/${rd}"
-mkdir -p "jobs/${jobId}" "runs/${jobId}" "data/${jobId}"
-# 确认脚本已支持 patience（防止旧文件残留）
+mkdir -p "jobs/${jobId}" "runs/${jobId}" "data/${jobId}" "weights"
+# 确认脚本已支持 patience / task / gpu-count（防止旧文件残留）
 if ! grep -q -- '--patience' train.py 2>/dev/null; then
   echo "remote train.py missing --patience" >&2
+  exit 42
+fi
+if ! grep -q -- '--task' train.py 2>/dev/null; then
+  echo "remote train.py missing --task" >&2
+  exit 42
+fi
+if ! grep -q -- '--gpu-count' train.py 2>/dev/null; then
+  echo "remote train.py missing --gpu-count；请先点「同步」" >&2
   exit 42
 fi
 PY=.venv/bin/python
 if [ ! -x "$PY" ]; then PY=python3; fi
 "$PY" -c "import ultralytics" || { echo "No module named ultralytics (python=$PY)" >&2; exit 43; }
-# device 由 train.py 自动选 GPU（--device auto），不由用户指定
-nohup "$PY" train.py --job-id "${jobId}" --data-dir "data/${jobId}" --model "${model}" --epochs ${epochs} --imgsz ${imgsz} --batch ${batch} --device auto --patience ${patience} --workers ${workers} > "jobs/${jobId}/train.log" 2>&1 &
+# device=auto：train.py 按空闲显存选 N 张卡；--model 可为官方名或本地 weights/*.pt
+nohup "$PY" train.py --job-id "${jobId}" --data-dir "data/${jobId}" --task "${task}" --model "${model}" --epochs ${epochs} --imgsz ${imgsz} --batch ${batch} --device auto --gpu-count ${gpuCount} --patience ${patience} --workers ${workers} > "jobs/${jobId}/train.log" 2>&1 &
 echo $! > "jobs/${jobId}/pid"
 sleep 0.3
 cat "jobs/${jobId}/pid"
@@ -522,7 +710,8 @@ LOG=""
 sf="$HOME/${rd}/jobs/${jobId}/status.json"
 lf="$HOME/${rd}/jobs/${jobId}/train.log"
 if [ -f "$sf" ]; then STATUS=$(cat "$sf"); fi
-if [ -f "$lf" ]; then LOG=$(tail -c 8000 "$lf"); fi
+# 多取一些字节：tqdm 常用 \\r 刷新，仅 tail -n 会几乎只剩一两行
+if [ -f "$lf" ]; then LOG=$(tail -c 65536 "$lf"); fi
 printf '%s\\n__SPLIT__\\n%s' "$STATUS" "$LOG"
 `;
     const { stdout } = await execBashScript(conn, inner, { timeoutMs: 20000 });
@@ -533,7 +722,10 @@ printf '%s\\n__SPLIT__\\n%s' "$STATUS" "$LOG"
     } catch {
       status = null;
     }
-    return { status, logTail: sanitizeTrainLog(logTail || '', { maxChars: 10000 }) };
+    return {
+      status,
+      logTail: sanitizeTrainLog(logTail || '', { maxChars: 48000, maxLines: 120 }),
+    };
   });
 }
 
@@ -594,6 +786,7 @@ module.exports = {
   testNodeConnection,
   fetchNodeMetrics,
   uploadLocalDir,
+  uploadLocalFile,
   startRemoteTrain,
   readRemoteStatus,
   cancelRemoteTrain,

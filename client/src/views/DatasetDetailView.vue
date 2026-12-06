@@ -186,7 +186,7 @@ onMounted(load)
         <el-empty v-else description="暂无样本。请到项目详情勾选已通过图片「加入数据集」。" />
       </div>
 
-      <div class="pager">
+      <div v-if="itemTotal > 0" class="pager">
         <el-pagination
           background
           layout="total, sizes, prev, pager, next, jumper"

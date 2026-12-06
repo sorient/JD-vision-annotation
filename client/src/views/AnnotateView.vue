@@ -213,7 +213,7 @@ async function onBrushDone({ blob, labelId, tempId }) {
   const { data } = await http.post(`/images/${payload.value.id}/masks`, fd)
   const maskImage = await loadMaskImage(data.url)
   annotations.value = [
-    ...annotations.value,
+    ...annotations.value.filter((a) => a.type !== 'background'),
     {
       id: tempId,
       type: 'brush',
@@ -234,16 +234,67 @@ function removeSelected(id = selectedId.value) {
 }
 
 const instanceAnns = computed(() =>
-  annotations.value.filter((a) => a.type !== 'classification')
+  annotations.value.filter((a) => a.type !== 'classification' && a.type !== 'background')
 )
+
+const isBackgroundImage = computed(() =>
+  annotations.value.some((a) => a.type === 'background')
+)
+
+function onAnnotationsUpdate(v) {
+  const next = Array.isArray(v) ? v : []
+  const hasInstance = next.some(
+    (a) => a.type !== 'classification' && a.type !== 'background'
+  )
+  annotations.value = hasInstance
+    ? next.filter((a) => a.type !== 'background')
+    : next
+  scheduleSave()
+}
+
+async function markAsBackground() {
+  if (readOnly.value) return
+  const hasInstances = instanceAnns.value.length > 0
+  if (hasInstances) {
+    const ok = await openConfirm({
+      title: '标记为无目标？',
+      message:
+        '将清除本图全部实例标注（框/多边形/画笔），并标记为「无目标」背景图，用于压误检训练。图像分类标注会保留。',
+      confirmText: '标记无目标',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  const keep = annotations.value.filter((a) => a.type === 'classification')
+  annotations.value = [
+    ...keep,
+    { id: 'bg', type: 'background', labelId: null, geometry: {} },
+  ]
+  selectedId.value = null
+  enterSelectMode()
+  scheduleSave()
+  message.value = '已标记为无目标（背景图）'
+}
+
+function clearBackgroundMark() {
+  if (readOnly.value) return
+  annotations.value = annotations.value.filter((a) => a.type !== 'background')
+  scheduleSave()
+  message.value = '已取消无目标标记'
+}
+
 async function requestClearAll() {
   if (readOnly.value) return
-  if (!instanceAnns.value.length && !annotations.value.some((a) => a.type === 'classification')) {
+  if (
+    !instanceAnns.value.length &&
+    !isBackgroundImage.value &&
+    !annotations.value.some((a) => a.type === 'classification')
+  ) {
     return
   }
   const ok = await openConfirm({
     title: '清空全部标注？',
-    message: '将删除本图全部实例与图像分类，且会自动保存。此操作不可从本页撤销。',
+    message: '将删除本图全部实例、无目标标记与图像分类，且会自动保存。此操作不可从本页撤销。',
     confirmText: '确认清空',
     danger: true,
   })
@@ -305,6 +356,11 @@ const canWithdraw = computed(() => {
     !payload.value?.assignedToId || payload.value.assignedToId === user.value?.id
   )
 })
+
+/** 已通过不再显示「通过」；仅已提交可审 */
+const canApprove = computed(
+  () => canReview.value && !!payload.value && status.value === 'submitted'
+)
 
 const imagesAll = ref([])
 
@@ -378,7 +434,7 @@ function onKey(e) {
     e.preventDefault()
     withdraw()
   }
-  if (k === 'e' && canReview.value && payload.value) {
+  if (k === 'e' && canApprove.value) {
     e.preventDefault()
     approve()
   }
@@ -427,7 +483,7 @@ onUnmounted(() => {
             提交审核 (W)
           </el-button>
           <el-button v-if="canWithdraw" title="快捷键 Q" @click="withdraw">撤回 (Q)</el-button>
-          <el-button v-if="canReview" type="success" title="快捷键 E" @click="approve">
+          <el-button v-if="canApprove" type="success" title="快捷键 E" @click="approve">
             通过 (E)
           </el-button>
           <el-button v-if="canReview" type="danger" title="快捷键 R" @click="reject">
@@ -593,10 +649,21 @@ onUnmounted(() => {
             </li>
             <li v-if="!instanceAnns.length" class="muted empty-ann">暂无实例标注</li>
           </ul>
+          <p v-if="isBackgroundImage" class="bg-mark-hint">
+            已标记为<strong>无目标</strong>（训练时作背景负样本）
+          </p>
           <div v-if="!readOnly" class="ann-actions">
             <el-button type="danger" :disabled="!selectedId" @click="removeSelected()">
               删除选中
             </el-button>
+            <el-button
+              v-if="!isBackgroundImage"
+              :disabled="readOnly"
+              @click="markAsBackground"
+            >
+              标记无目标
+            </el-button>
+            <el-button v-else @click="clearBackgroundMark">取消无目标</el-button>
             <el-button :disabled="!annotations.length" @click="requestClearAll">清空全部</el-button>
           </div>
         </section>
@@ -615,7 +682,7 @@ onUnmounted(() => {
         :active-label-id="activeLabelId"
         :selected-id="selectedId"
         :read-only="readOnly"
-        @update:annotations="(v) => { annotations = v; scheduleSave() }"
+        @update:annotations="onAnnotationsUpdate"
         @select="(id) => (selectedId = id)"
         @remove="removeSelected"
         @enter-select-mode="enterSelectMode"
@@ -837,6 +904,20 @@ onUnmounted(() => {
   color: var(--accent-strong);
   box-shadow: inset 2px 0 0 var(--accent);
 }
+.bg-mark-hint {
+  margin: 0 0 0.55rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.bg-mark-hint strong {
+  font-weight: 600;
+  color: var(--accent-strong, var(--accent));
+}
 .ann-list li.empty-ann {
   cursor: default;
   opacity: 0.7;
@@ -846,8 +927,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 0.5rem;
 }
-.ann-actions .el-button + .el-button {
-  margin-left: 0;
+.ann-actions :deep(.el-button) {
+  margin: 0;
 }
 .side-hotkeys {
   margin: 0;
